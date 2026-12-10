@@ -1,0 +1,1413 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <Preferences.h>
+#include <ArduinoJson.h>
+#include <LovyanGFX.hpp>
+
+const int PIN_SCLK = 4;
+const int PIN_MOSI = 6;
+const int PIN_DC   = 10;
+const int PIN_CS   = 7;
+const int PIN_RST  = 3;
+const int PIN_BTN  = 9;
+
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_GC9A01 _panel;
+  lgfx::Bus_SPI      _bus;
+public:
+  LGFX(void) {
+    {
+      auto cfg = _bus.config();
+      cfg.spi_host    = SPI2_HOST;
+      cfg.spi_mode    = 0;
+      cfg.freq_write  = 20000000;
+      cfg.spi_3wire   = true;
+      cfg.use_lock    = true;
+      cfg.dma_channel = SPI_DMA_CH_AUTO;
+      cfg.pin_sclk    = PIN_SCLK;
+      cfg.pin_mosi    = PIN_MOSI;
+      cfg.pin_miso    = -1;
+      cfg.pin_dc      = PIN_DC;
+      _bus.config(cfg);
+      _panel.setBus(&_bus);
+    }
+    {
+      auto cfg = _panel.config();
+      cfg.pin_cs       = PIN_CS;
+      cfg.pin_rst      = PIN_RST;
+      cfg.panel_width  = 240;
+      cfg.panel_height = 240;
+      cfg.readable     = false;
+      cfg.invert       = true;
+      _panel.config(cfg);
+    }
+    setPanel(&_panel);
+  }
+};
+
+LGFX lcd;
+LGFX_Sprite canvas(&lcd);
+WebServer server(80);
+Preferences prefs;
+
+bool isSetupMode = false;
+
+struct StudyState {
+  String subject = "READY";
+  String difficulty = "AUTO AI";
+  int diffScore = 50;
+  String hudAnswer = "SNAP PHOTO";
+  String hudHint = "AUTO ANALYZE";
+  String keyConcept = "SMART STUDY APP";
+  int solvedCount = 0;
+  int displayMode = 0;
+  bool isScanning = false;
+  int scanAngle = 0;
+
+  unsigned long timerDurationMs = 25UL * 60UL * 1000UL;
+  unsigned long timerStartMs = 0;
+  unsigned long timerPausedRemainMs = 25UL * 60UL * 1000UL;
+  bool timerRunning = false;
+
+  String ipStr = "";
+} study;
+
+uint16_t getAccentColor() {
+  if (study.diffScore >= 80) return TFT_RED;
+  if (study.diffScore >= 60) return TFT_GOLD;
+  if (study.diffScore >= 35) return TFT_CYAN;
+  return TFT_GREEN;
+}
+
+unsigned long getTimerRemainMs() {
+  if (!study.timerRunning) {
+    return study.timerPausedRemainMs;
+  }
+  unsigned long elapsed = millis() - study.timerStartMs;
+  if (elapsed >= study.timerDurationMs) {
+    study.timerRunning = false;
+    study.timerPausedRemainMs = 0;
+    return 0;
+  }
+  return study.timerDurationMs - elapsed;
+}
+
+void drawSetupScreen() {
+  canvas.fillScreen(TFT_BLACK);
+  canvas.drawCircle(120, 120, 116, TFT_GOLD);
+  canvas.drawCircle(120, 120, 112, 0x4208);
+
+  canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextColor(TFT_GOLD);
+  canvas.drawString("WIFI SETUP MODE", 120, 44);
+
+  canvas.setFont(&fonts::Font0);
+  canvas.setTextColor(TFT_LIGHTGREY);
+  canvas.drawString("1. Connect Phone WiFi:", 120, 74);
+
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextColor(TFT_CYAN);
+  canvas.drawString("ESP32-StudyAI", 120, 94);
+
+  canvas.setFont(&fonts::Font0);
+  canvas.setTextColor(TFT_LIGHTGREY);
+  canvas.drawString("2. Open in Browser:", 120, 122);
+
+  canvas.setFont(&fonts::Font4);
+  canvas.setTextColor(TFT_GREEN);
+  canvas.drawString("192.168.4.1", 120, 148);
+
+  canvas.setFont(&fonts::Font0);
+  canvas.setTextColor(TFT_WHITE);
+  canvas.drawString("Select WiFi & Save", 120, 184);
+
+  canvas.pushSprite(0, 0);
+}
+
+void drawScanningScreen() {
+  canvas.fillScreen(TFT_BLACK);
+  canvas.drawCircle(120, 120, 116, 0x2104);
+  canvas.drawCircle(120, 120, 82, 0x18E3);
+  canvas.drawCircle(120, 120, 48, 0x18E3);
+
+  int a1 = study.scanAngle % 360;
+  int a2 = (study.scanAngle + 75) % 360;
+  if (a2 < a1) a2 += 360;
+  canvas.drawArc(120, 120, 115, 106, a1, a2, TFT_CYAN);
+
+  canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextColor(TFT_CYAN);
+  canvas.drawString("SCANNING...", 120, 108);
+
+  canvas.setFont(&fonts::Font0);
+  canvas.setTextColor(TFT_LIGHTGREY);
+  canvas.drawString("ANALYZING PROBLEM", 120, 132);
+  canvas.pushSprite(0, 0);
+}
+
+void drawStudyHUD() {
+  if (isSetupMode) {
+    drawSetupScreen();
+    return;
+  }
+  if (study.isScanning) {
+    drawScanningScreen();
+    return;
+  }
+
+  canvas.fillScreen(TFT_BLACK);
+  uint16_t accent = getAccentColor();
+
+  if (study.displayMode == 2) {
+    unsigned long remainMs = getTimerRemainMs();
+    unsigned long remainSec = (remainMs + 999UL) / 1000UL;
+    unsigned long totalSec = max(1UL, study.timerDurationMs / 1000UL);
+    int mins = remainSec / 60;
+    int secs = remainSec % 60;
+
+    int sweep = map(constrain(remainSec, 0UL, totalSec), 0, totalSec, 0, 360);
+    uint16_t ringColor = (remainSec == 0) ? TFT_GOLD : (study.timerRunning ? TFT_GREEN : TFT_YELLOW);
+
+    canvas.drawCircle(120, 120, 116, 0x2945);
+    if (sweep > 0) {
+      canvas.drawArc(120, 120, 115, 109, 270, 270 + sweep, ringColor);
+    }
+
+    canvas.setTextDatum(middle_center);
+    canvas.setFont(&fonts::Font2);
+    canvas.setTextColor(ringColor);
+    canvas.drawString(remainSec == 0 ? "TIME UP!" : (study.timerRunning ? "FOCUS TIMER" : "PAUSED"), 120, 44);
+
+    char buf[12];
+    snprintf(buf, sizeof(buf), "%02d:%02d", mins, secs);
+    canvas.setFont(&fonts::Font4);
+    canvas.setTextColor(TFT_WHITE);
+    canvas.drawString(buf, 120, 102);
+
+    canvas.setFont(&fonts::Font0);
+    canvas.setTextColor(TFT_CYAN);
+    canvas.drawString("SET: " + String(study.timerDurationMs / 60000UL) + " MIN", 120, 138);
+
+    canvas.setFont(&fonts::Font2);
+    canvas.setTextColor(TFT_YELLOW);
+    canvas.drawString("SOLVED: " + String(study.solvedCount), 120, 162);
+
+    canvas.setFont(&fonts::Font0);
+    canvas.setTextColor(TFT_LIGHTGREY);
+    canvas.drawString("[BTN: ANSWER HUD]", 120, 192);
+    canvas.pushSprite(0, 0);
+    return;
+  }
+
+  canvas.drawCircle(120, 120, 118, 0x2945);
+  int arcEnd = map(constrain(study.diffScore, 10, 100), 10, 100, 135, 405);
+  canvas.drawArc(120, 120, 116, 111, 135, arcEnd, accent);
+
+  canvas.setTextDatum(middle_center);
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextColor(accent);
+  String topStr = study.subject + "  #" + String(study.solvedCount);
+  canvas.drawString(topStr, 120, 30);
+
+  canvas.setFont(&fonts::Font0);
+  canvas.setTextColor(TFT_LIGHTGREY);
+  canvas.drawString("LEVEL: " + study.difficulty, 120, 50);
+
+  canvas.fillRoundRect(24, 68, 192, 70, 12, 0x10A2);
+  canvas.drawRoundRect(24, 68, 192, 70, 12, accent);
+
+  if (study.displayMode == 0) {
+    canvas.setFont(&fonts::Font0);
+    canvas.setTextColor(TFT_LIGHTGREY);
+    canvas.drawString("ANSWER", 120, 82);
+
+    String ans = study.hudAnswer;
+    if (ans.length() > 13) canvas.setFont(&fonts::Font2);
+    else canvas.setFont(&fonts::Font4);
+    canvas.setTextColor(TFT_WHITE);
+    if (ans.length() > 24) ans = ans.substring(0, 24);
+    canvas.drawString(ans, 120, 112);
+  } else {
+    canvas.setFont(&fonts::Font0);
+    canvas.setTextColor(TFT_YELLOW);
+    canvas.drawString("KEY FORMULA / HINT", 120, 82);
+
+    canvas.setFont(&fonts::Font2);
+    canvas.setTextColor(TFT_WHITE);
+    String hint = study.hudHint;
+    if (hint.length() > 22) hint = hint.substring(0, 22);
+    canvas.drawString(hint, 120, 112);
+  }
+
+  canvas.setFont(&fonts::Font0);
+  canvas.setTextColor(TFT_CYAN);
+  String conceptStr = study.keyConcept;
+  if (conceptStr.length() > 28) conceptStr = conceptStr.substring(0, 28);
+  canvas.drawString(conceptStr, 120, 156);
+
+  canvas.setTextColor(TFT_LIGHTGREY);
+  canvas.drawString(study.displayMode == 0 ? "[BTN: FORMULA HINT]" : "[BTN: TIMER]", 120, 178);
+
+  canvas.setTextColor(0x7BEF);
+  canvas.drawString(study.ipStr, 120, 200);
+
+  canvas.pushSprite(0, 0);
+}
+
+const char SETUP_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <title>AI 스캐너 Wi-Fi 설정</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Malgun Gothic', sans-serif; background: #f1f5f9; color: #0f172a; margin: 0; padding: 0 0 32px; }
+    .header { background: linear-gradient(135deg, #1e1b4b, #4f46e5); color: white; padding: 24px 18px 30px; border-radius: 0 0 24px 24px; }
+    .header h1 { margin: 0; font-size: 20px; }
+    .header p { margin: 6px 0 0; font-size: 13px; color: #c7d2fe; }
+    .wrap { max-width: 480px; margin: -16px auto 0; padding: 0 14px; }
+    .card { background: white; border-radius: 18px; padding: 18px; margin-bottom: 14px; box-shadow: 0 4px 16px rgba(15,23,42,0.06); border: 1px solid #e2e8f0; }
+    .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    .scan-btn { background: #eef2ff; color: #4f46e5; border: 1px solid #c7d2fe; padding: 7px 12px; border-radius: 10px; font-size: 12px; font-weight: 700; cursor: pointer; }
+    .net-list { max-height: 210px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 12px; margin-bottom: 14px; }
+    .net-item { display: flex; justify-content: space-between; align-items: center; padding: 12px 14px; border-bottom: 1px solid #f1f5f9; cursor: pointer; }
+    .net-item:last-child { border-bottom: none; }
+    .net-item:active, .net-item.selected { background: #eef2ff; }
+    .net-name { font-weight: 700; font-size: 14px; color: #1e293b; }
+    .net-rssi { font-size: 12px; color: #64748b; }
+    label { display: block; font-size: 12px; font-weight: 700; color: #475569; margin: 10px 0 5px; }
+    input { width: 100%; padding: 12px; border-radius: 12px; border: 1px solid #cbd5e1; font-size: 15px; }
+    .pw-wrap { position: relative; }
+    .pw-toggle { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); background: none; border: none; color: #64748b; font-size: 12px; font-weight: 700; cursor: pointer; }
+    .save-btn { width: 100%; margin-top: 16px; padding: 15px; border: none; border-radius: 14px; background: #4f46e5; color: white; font-size: 16px; font-weight: 700; cursor: pointer; box-shadow: 0 6px 14px rgba(79,70,229,0.25); }
+    .note { font-size: 12px; color: #64748b; line-height: 1.5; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>📶 AI 스캐너 Wi-Fi 연결 설정</h1>
+    <p>연결할 와이파이나 핫스팟 이름을 선택 또는 직접 입력하세요</p>
+  </div>
+  <div class="wrap">
+    <div class="card">
+      <div class="row">
+        <span style="font-size:14px; font-weight:800;">주변 와이파이 목록</span>
+        <button class="scan-btn" onclick="scanWifi()">🔄 다시 검색</button>
+      </div>
+      <div class="net-list" id="netList">
+        <div style="padding:16px; text-align:center; color:#64748b; font-size:13px;">주변 와이파이를 검색하는 중...</div>
+      </div>
+
+      <label>와이파이 이름 (SSID)</label>
+      <input type="text" id="ssid" placeholder="목록에서 터치하거나 직접 입력 (예: iptime)">
+
+      <label>와이파이 비밀번호</label>
+      <div class="pw-wrap">
+        <input type="password" id="pass" placeholder="비밀번호가 없으면 비워두세요">
+        <button type="button" class="pw-toggle" onclick="togglePw()">표시</button>
+      </div>
+
+      <button class="save-btn" id="saveBtn" onclick="saveWifi()">💾 저장하고 연결하기</button>
+      <div class="note">
+        • 목록에 보이지 않으면 위 칸에 2.4GHz 와이파이(또는 핫스팟) 이름을 직접 적고 저장하세요.<br>
+        • 재부팅 후 원형 화면에 새로 뜨는 IP 주소로 접속하면 됩니다.
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function togglePw() {
+      const p = document.getElementById('pass');
+      p.type = p.type === 'password' ? 'text' : 'password';
+    }
+
+    async function scanWifi() {
+      const box = document.getElementById('netList');
+      box.innerHTML = '<div style="padding:16px; text-align:center; color:#64748b; font-size:13px;">검색 중...</div>';
+      try {
+        const res = await fetch('/api/scan');
+        const list = await res.json();
+        if (!list.length) {
+          box.innerHTML = '<div style="padding:16px; text-align:center; color:#64748b; font-size:13px;">검색된 2.4GHz 와이파이가 없습니다. 이름을 직접 입력하세요.</div>';
+          return;
+        }
+        box.innerHTML = '';
+        list.forEach(item => {
+          const div = document.createElement('div');
+          div.className = 'net-item';
+          div.innerHTML = `<span class="net-name">${item.ssid}</span><span class="net-rssi">${item.enc ? '🔒' : '🔓'} ${item.rssi}dBm</span>`;
+          div.onclick = () => {
+            document.querySelectorAll('.net-item').forEach(el => el.classList.remove('selected'));
+            div.classList.add('selected');
+            document.getElementById('ssid').value = item.ssid;
+            document.getElementById('pass').focus();
+          };
+          box.appendChild(div);
+        });
+      } catch (e) {
+        box.innerHTML = '<div style="padding:16px; text-align:center; color:#ef4444; font-size:13px;">검색 실패 - 이름을 직접 입력해 주세요.</div>';
+      }
+    }
+
+    async function saveWifi() {
+      const ssid = document.getElementById('ssid').value.trim();
+      const pass = document.getElementById('pass').value;
+      if (!ssid) return alert('연결할 와이파이 이름을 입력해 주세요.');
+
+      const btn = document.getElementById('saveBtn');
+      btn.disabled = true;
+      btn.innerText = '저장 및 재부팅 중...';
+
+      try {
+        await fetch('/api/save_wifi', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ ssid, pass })
+        });
+        alert('설정이 저장되었습니다!\n원형 화면에 새로 표시되는 IP 주소를 확인해 접속하세요.');
+      } catch (e) {
+        alert('저장 완료! 원형 화면에 새로 뜨는 IP 주소를 확인해 주세요.');
+      }
+    }
+
+    window.addEventListener('load', scanWifi);
+  </script>
+</body>
+</html>
+)rawliteral";
+
+const char MANIFEST_JSON[] PROGMEM = R"rawliteral(
+{
+  "name": "AI 스터디 스캐너",
+  "short_name": "AI스캐너",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#312e81",
+  "theme_color": "#4f46e5",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
+)rawliteral";
+
+const char ICON_SVG[] PROGMEM = R"rawliteral(
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#312e81"/>
+      <stop offset="100%" stop-color="#4f46e5"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#g)"/>
+  <path d="M110 175V130c0-11 9-20 20-20h45M337 110h45c11 0 20 9 20 20v45M402 337v45c0 11-9 20-20 20h-45M175 402h-45c-11 0-20-9-20-20v-45" fill="none" stroke="#38bdf8" stroke-width="24" stroke-linecap="round"/>
+  <text x="256" y="285" font-family="sans-serif" font-size="136" font-weight="bold" fill="#ffffff" text-anchor="middle">fx</text>
+  <line x1="125" y1="256" x2="387" y2="256" stroke="#34d399" stroke-width="10" stroke-dasharray="18 12"/>
+</svg>
+)rawliteral";
+
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="theme-color" content="#4f46e5">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="AI스캐너">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <title>AI 스터디 스캐너</title>
+  <style>
+    :root { --bg: #f1f5f9; --card: #ffffff; --primary: #4f46e5; --text: #0f172a; --muted: #64748b; --border: #e2e8f0; }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Malgun Gothic', sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 0 0 40px; }
+    .topbar { background: linear-gradient(135deg, #312e81 0%, #4f46e5 100%); color: white; padding: 22px 18px 28px; border-radius: 0 0 26px 26px; box-shadow: 0 8px 20px rgba(79, 70, 229, 0.2); }
+    .topbar-inner { max-width: 520px; margin: 0 auto; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .topbar h1 { margin: 0; font-size: 20px; }
+    .topbar p { margin: 4px 0 0; font-size: 12px; color: #c7d2fe; }
+    .status-pill { background: rgba(255,255,255,0.18); padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+    .wrap { max-width: 520px; margin: -14px auto 0; padding: 0 14px; }
+    .card { background: var(--card); border-radius: 20px; padding: 18px; margin-bottom: 14px; box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06); border: 1px solid var(--border); }
+    .scan-actions { display: grid; grid-template-columns: 1.6fr 1fr; gap: 10px; }
+    .file-wrap { position: relative; overflow: hidden; border-radius: 16px; }
+    .file-wrap input[type="file"] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; z-index: 2; font-size: 100px; }
+    .btn-cam { display: flex; align-items: center; justify-content: center; gap: 6px; background: linear-gradient(135deg, #4f46e5, #6366f1); color: white; font-size: 16px; font-weight: 700; padding: 16px 10px; border-radius: 16px; box-shadow: 0 6px 14px rgba(79, 70, 229, 0.28); text-align: center; }
+    .btn-album { display: flex; align-items: center; justify-content: center; gap: 6px; background: #eef2ff; color: var(--primary); font-size: 14px; font-weight: 700; padding: 16px 8px; border-radius: 16px; border: 1px solid #c7d2fe; text-align: center; }
+    .preview-box { position: relative; margin-top: 14px; border-radius: 14px; overflow: hidden; display: none; background: #0f172a; border: 2px solid #c7d2fe; }
+    .preview-box img { display: block; width: 100%; max-height: 210px; object-fit: contain; }
+    .scan-laser { position: absolute; left: 0; right: 0; height: 3px; background: #38bdf8; box-shadow: 0 0 12px #38bdf8, 0 0 24px #38bdf8; animation: laserMove 1.4s infinite ease-in-out; display: none; }
+    @keyframes laserMove { 0% { top: 6%; } 50% { top: 92%; } 100% { top: 6%; } }
+    .hud-bar { display: flex; gap: 6px; background: #f8fafc; padding: 5px; border-radius: 12px; border: 1px solid var(--border); margin-top: 12px; }
+    .hud-btn { flex: 1; border: none; background: transparent; color: var(--muted); padding: 9px 4px; border-radius: 9px; font-size: 12px; font-weight: 700; cursor: pointer; }
+    .hud-btn.active { background: white; color: var(--primary); box-shadow: 0 2px 6px rgba(0,0,0,0.06); }
+    .timer-panel { margin-top: 12px; padding: 14px; background: #f8fafc; border-radius: 14px; border: 1px solid var(--border); }
+    .preset-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 10px; }
+    .preset-btn { background: white; border: 1px solid #cbd5e1; color: #1e293b; padding: 8px 4px; border-radius: 10px; font-size: 13px; font-weight: 700; cursor: pointer; }
+    .custom-time-row { display: flex; gap: 8px; }
+    .custom-time-row input { width: 96px; padding: 10px; border-radius: 10px; border: 1px solid #cbd5e1; font-size: 15px; font-weight: 700; text-align: center; }
+    .btn-start-timer { flex: 1; background: #10b981; color: white; border: none; border-radius: 10px; font-size: 14px; font-weight: 700; cursor: pointer; }
+    .timer-ctrl-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+    .btn-ctrl { background: white; border: 1px solid #cbd5e1; color: #334155; padding: 9px; border-radius: 10px; font-size: 13px; font-weight: 700; cursor: pointer; }
+    .res-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    .tag-group { display: flex; gap: 6px; align-items: center; }
+    .tag { font-size: 11px; font-weight: 800; padding: 4px 10px; border-radius: 999px; }
+    .tag-sub { background: #e0e7ff; color: #3730a3; }
+    .tag-diff { background: #fef3c7; color: #92400e; }
+    .detected-eq { background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 10px; padding: 8px 12px; font-size: 13px; color: #334155; font-family: monospace; margin-bottom: 12px; word-break: break-all; }
+    .ans-hero { background: linear-gradient(135deg, #ecfdf5 0%, #d1fae5 100%); border: 1px solid #6ee7b7; border-radius: 16px; padding: 16px; margin-bottom: 16px; }
+    .ans-label { font-size: 12px; font-weight: 700; color: #047857; }
+    .ans-main { font-size: 26px; font-weight: 800; color: #064e3b; margin-top: 4px; word-break: break-word; }
+    .steps-title { font-size: 14px; font-weight: 800; color: #1e293b; margin-bottom: 10px; }
+    .step-card { background: #f8fafc; border-radius: 14px; padding: 13px 14px; margin-bottom: 9px; border-left: 4px solid var(--primary); }
+    .step-num { font-size: 11px; font-weight: 800; color: var(--primary); margin-bottom: 3px; }
+    .step-body { font-size: 14px; line-height: 1.6; color: #1e293b; }
+    .inline-edit-box { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+    .inline-edit-label { font-size: 12px; font-weight: 700; color: #475569; margin-bottom: 6px; display: block; }
+    .inline-edit-row { display: flex; gap: 8px; }
+    .inline-edit-row input { flex: 1; padding: 10px 12px; border-radius: 10px; border: 1px solid #cbd5e1; font-size: 14px; font-family: monospace; }
+    .re-btn { padding: 10px 14px; border: none; border-radius: 10px; background: var(--primary); color: white; font-size: 13px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+    .wifi-reset-btn { width: 100%; padding: 11px; border: 1px solid #fca5a5; border-radius: 12px; background: #fef2f2; color: #b91c1c; font-size: 13px; font-weight: 700; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="topbar-inner">
+      <div>
+        <h1>✨ AI 스터디 스캐너</h1>
+        <p>적응형 명암 보정 · 정밀 수식 추출 · 집중 타이머</p>
+      </div>
+      <span class="status-pill" id="statusPill">자동 분석 준비</span>
+    </div>
+  </div>
+
+  <div class="wrap">
+    <div class="card">
+      <div class="scan-actions">
+        <div class="file-wrap">
+          <div class="btn-cam">📸 문제 바로 찍기</div>
+          <input type="file" id="camInput" accept="image/*" capture="environment" onchange="handleImage(event)">
+        </div>
+        <div class="file-wrap">
+          <div class="btn-album">🖼️ 앨범 선택</div>
+          <input type="file" id="albumInput" accept="image/*" onchange="handleImage(event)">
+        </div>
+      </div>
+
+      <div class="preview-box" id="previewBox">
+        <img id="preview" alt="문제 이미지">
+        <div class="scan-laser" id="scanLaser"></div>
+      </div>
+
+      <div class="hud-bar">
+        <button class="hud-btn active" id="mBtn0" onclick="setMode(0)">전광판: 정답</button>
+        <button class="hud-btn" id="mBtn1" onclick="setMode(1)">공식 힌트</button>
+        <button class="hud-btn" id="mBtn2" onclick="setMode(2)">공부 타이머</button>
+      </div>
+
+      <div class="timer-panel">
+        <div style="font-size:12px; font-weight:800; color:#334155; margin-bottom:8px;">⏱️ 집중 타이머 시간 직접 설정</div>
+        <div class="preset-row">
+          <button class="preset-btn" onclick="applyCustomTimer(10)">10분</button>
+          <button class="preset-btn" onclick="applyCustomTimer(25)">25분</button>
+          <button class="preset-btn" onclick="applyCustomTimer(45)">45분</button>
+          <button class="preset-btn" onclick="applyCustomTimer(60)">60분</button>
+        </div>
+        <div class="custom-time-row">
+          <input type="number" id="customMinInput" min="1" max="180" value="30" placeholder="분">
+          <button class="btn-start-timer" onclick="applyCustomTimer()">▶ 설정 시간으로 타이머 시작</button>
+        </div>
+        <div class="timer-ctrl-row">
+          <button class="btn-ctrl" onclick="controlTimer('toggle')">⏸ 일시정지 / ▶ 재개</button>
+          <button class="btn-ctrl" onclick="controlTimer('reset')">🔄 시간 초기화</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" id="resultCard" style="display:none;">
+      <div class="res-header">
+        <div class="tag-group">
+          <span class="tag tag-sub" id="resSub">MATH</span>
+          <span class="tag tag-diff" id="resDiff">SOLVED</span>
+        </div>
+        <span style="font-size:12px; color:var(--muted); font-weight:600;" id="resConcept">핵심 개념</span>
+      </div>
+      <div class="detected-eq" id="resDetected">인식된 수식: -</div>
+      <div class="ans-hero">
+        <div class="ans-label">분석 결과</div>
+        <div class="ans-main" id="resAns">-</div>
+      </div>
+      <div class="steps-title">📘 단계별 분석 및 풀이</div>
+      <div id="resSteps"></div>
+
+      <div class="inline-edit-box">
+        <span class="inline-edit-label">✏️ 카메라 인식 결과 확인 (다르게 찍혔다면 아래 식만 고쳐서 재계산):</span>
+        <div class="inline-edit-row">
+          <input type="text" id="ocrText" placeholder="예: -x^2 + 7x - 10 = 0">
+          <button class="re-btn" onclick="solveManual()">⚡ 재계산</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" style="padding: 14px;">
+      <div style="font-size:12px; color:#475569; line-height:1.5; margin-bottom:10px;">
+        💡 <b>촬영 팁:</b> 화면 상단 시계나 다른 번호가 함께 들어가지 않도록 <b>식 한 줄만 확대</b>해서 찍으면 가장 정확합니다.
+      </div>
+      <button class="wifi-reset-btn" onclick="resetWifi()">📶 다른 Wi-Fi로 다시 설정하기</button>
+    </div>
+  </div>
+
+  <script>
+    let ocrLoaderPromise = null;
+    function ensureOCRReady() {
+      if (typeof Tesseract !== 'undefined') return Promise.resolve();
+      if (ocrLoaderPromise) return ocrLoaderPromise;
+      ocrLoaderPromise = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+        s.async = true;
+        s.onload = () => resolve();
+        s.onerror = () => { ocrLoaderPromise = null; reject(new Error('OCR 엔진 로드 실패')); };
+        document.head.appendChild(s);
+      });
+      return ocrLoaderPromise;
+    }
+    window.addEventListener('load', () => {
+      setTimeout(() => { ensureOCRReady().catch(() => {}); }, 800);
+    });
+
+    async function safePost(url, bodyObj) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 2500);
+      try {
+        await fetch(url, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: bodyObj ? JSON.stringify(bodyObj) : '{}',
+          signal: ctrl.signal
+        });
+      } catch (e) {
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    async function resetWifi() {
+      if (!confirm('저장된 Wi-Fi 설정을 지우고 초기 Wi-Fi 선택 화면으로 돌아갈까요?')) return;
+      await safePost('/api/reset_wifi', null);
+      alert('초기화되었습니다. 휴대폰 Wi-Fi에서 [ESP32-StudyAI]에 연결한 뒤 192.168.4.1 로 접속하세요.');
+    }
+
+    function highlightMode(m) {
+      [0, 1, 2].forEach(i => document.getElementById('mBtn' + i).classList.toggle('active', i === m));
+    }
+
+    async function setMode(m) {
+      highlightMode(m);
+      await safePost('/api/mode', { mode: m });
+    }
+
+    async function applyCustomTimer(presetMin) {
+      const inp = document.getElementById('customMinInput');
+      const mins = presetMin !== undefined ? presetMin : Math.max(1, Math.min(180, parseInt(inp.value || '25', 10)));
+      inp.value = mins;
+      highlightMode(2);
+      document.getElementById('statusPill').innerText = mins + '분 타이머 시작';
+      await safePost('/api/timer', { action: 'set', minutes: mins });
+    }
+
+    async function controlTimer(act) {
+      highlightMode(2);
+      await safePost('/api/timer', { action: act });
+      document.getElementById('statusPill').innerText = act === 'reset' ? '타이머 초기화' : '타이머 상태 변경';
+    }
+
+    function fmtNum(n) {
+      if (Math.abs(n) < 1e-9) return '0';
+      if (Math.abs(n - Math.round(n)) < 1e-7) return String(Math.round(n));
+      return String(Number(n.toFixed(4)));
+    }
+
+    // OCR 오인식(대문자 X, 제곱 기호, 테두리 기호, = O 등) 정밀 복원
+    function normalizeChunk(str) {
+      let s = str
+        .replace(/^\s*(?:\[?\d+\]?[.)\]:]|문제\s*\d*[.:]?)\s*/g, '')
+        .replace(/[가-힣]+/g, ' ')
+        .replace(/[×✕✖]/g, '*')
+        .replace(/[÷]/g, '/')
+        .replace(/[−–—‐]/g, '-')
+        .replace(/²/g, '^2').replace(/³/g, '^3').replace(/⁴/g, '^4')
+        .replace(/[\{\[]/g, '(').replace(/[\}\]]/g, ')')
+        .replace(/\bX\b/g, 'x')
+        .replace(/X(?=\s*[\^'"`*0-9])/g, 'x')
+        .replace(/([0-9])X\b/g, '$1x')
+        .replace(/\bY\b/g, 'y')
+        .replace(/([0-9])Y\b/g, '$1y')
+        .replace(/\bd\s*[\/l1|]\s*d\s*x\b/gi, 'd/dx')
+        .replace(/=\s*[OoQD\(\)\[\]@]+\s*$/g, '= 0')
+        .replace(/=\s*[OoQD]\b/g, '= 0')
+        .replace(/=\s*$/g, '= 0')
+        .replace(/([xyzabcnt])\s*[\*'"`A^~°]\s*([2-9])(?![0-9.])/gi, '$1^$2')
+        .replace(/([xyzabcnt])\s*([2-9])(?![0-9.])/gi, '$1^$2')
+        .replace(/^[|_•·~:;,.\\\/]+|[|_•·~:;,.\\\/]+$/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      if (!/x/i.test(s) && !/y/i.test(s)) {
+        const stripped = s.replace(/\b(sin|cos|tan|sqrt|log|ln|exp|abs|pow|pi|int|lim|limit|diff|ohm)\b/gi, '');
+        const m = stripped.match(/\b([tanc])\b/i);
+        if (m) {
+          const v = m[1];
+          s = s.replace(new RegExp(`\\b${v}\\b`, 'g'), 'x').replace(new RegExp(`${v}\\^`, 'g'), 'x^');
+        }
+      }
+      return s;
+    }
+
+    function extractAllCandidates(raw) {
+      const lines = raw.split(/\n+/).map(l => l.trim()).filter(Boolean);
+      const cands = [];
+      const addCand = (v) => {
+        const t = (v || '').trim();
+        if (t && !cands.includes(t)) cands.push(t);
+      };
+
+      for (const line of lines) {
+        const norm = normalizeChunk(line);
+        addCand(norm);
+
+        // 잡음이 섞인 줄에서 순수 다항식/방정식 부분만 별도로 추출
+        const subMatches = norm.match(/[\-+]?\s*(?:\d*(?:\.\d+)?\s*x(?:\s*\^\s*\d+)?|\d+(?:\.\d+)?)(?:\s*[\-+]\s*(?:\d*(?:\.\d+)?\s*x(?:\s*\^\s*\d+)?|\d+(?:\.\d+)?))+(?:\s*=\s*[\-+]?\s*(?:\d*(?:\.\d+)?\s*x(?:\s*\^\s*\d+)?|\d+(?:\.\d+)?))*/gi);
+        if (subMatches) {
+          subMatches.forEach(m => addCand(m));
+        }
+      }
+      const joined = normalizeChunk(lines.join(' '));
+      addCand(joined);
+      return cands;
+    }
+
+    function toJsMath(expr) {
+      let s = expr.trim()
+        .replace(/√\s*\(([^)]+)\)/g, 'sqrt($1)')
+        .replace(/√\s*([0-9.]+|[a-zA-Z])/g, 'sqrt($1)')
+        .replace(/\bpi\b/gi, 'PI')
+        .replace(/\bln\s*\(/gi, 'log(')
+        .replace(/(\d)\s*([a-zA-Z(])/g, '$1*$2')
+        .replace(/\b([xyzabcnt])\s*\(/gi, '$1*(')
+        .replace(/\)\s*([0-9a-zA-Z(])/g, ')*$1');
+
+      for (let i = 0; i < 3; i++) {
+        s = s.replace(/([a-zA-Z0-9_.]+|\([^()]+\))\s*\^\s*([\-+]?[0-9.]+|\([^()]+\)|[a-zA-Z0-9_.]+)/g, 'Math.pow($1,$2)');
+      }
+      return s;
+    }
+
+    function evalExpr(expr, scope) {
+      const js = toJsMath(expr);
+      const keys = Object.keys(scope || {});
+      const vals = Object.values(scope || {});
+      const fn = new Function(...keys, 'with(Math){ return (' + js + '); }');
+      return fn(...vals);
+    }
+
+    function extractPolyCoeffs(expr) {
+      try {
+        const f = (x) => evalExpr(expr, { x });
+        const f0 = f(0), f1 = f(1), fm1 = f(-1), f2 = f(2), fm2 = f(-2), f3 = f(3);
+        if ([f0, f1, fm1, f2, fm2, f3].some(v => typeof v !== 'number' || !isFinite(v))) return null;
+        const S1 = (f1 + fm1) / 2 - f0, S2 = (f2 + fm2) / 2 - f0;
+        const c4 = (S2 - 4 * S1) / 12, c2 = S1 - c4;
+        const D1 = (f1 - fm1) / 2, D2 = (f2 - fm2) / 2;
+        const c3 = (D2 - 2 * D1) / 6, c1 = D1 - c3, c0 = f0;
+        if (Math.abs(c4 * 81 + c3 * 27 + c2 * 9 + c1 * 3 + c0 - f3) > 1e-4) return null;
+        return [c4, c3, c2, c1, c0];
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function formatPoly(coeffs) {
+      const deg = coeffs.length - 1, parts = [];
+      coeffs.forEach((c, idx) => {
+        if (Math.abs(c) < 1e-9) return;
+        const p = deg - idx, sign = c < 0 ? '-' : '+', absC = Math.abs(c);
+        const coeffStr = (p > 0 && Math.abs(absC - 1) < 1e-9) ? '' : fmtNum(absC);
+        const varStr = p === 0 ? '' : (p === 1 ? 'x' : `x^${p}`);
+        parts.push({ sign, term: coeffStr + varStr });
+      });
+      if (!parts.length) return '0';
+      return parts.map((it, i) => (i === 0 ? (it.sign === '-' ? '-' : '') + it.term : ` ${it.sign} ${it.term}`)).join('');
+    }
+
+    function solveQuadraticCoeffs(a, b, c) {
+      const D = b * b - 4 * a * c;
+      if (D > 1e-9) {
+        const sorted = [(-b - Math.sqrt(D)) / (2 * a), (-b + Math.sqrt(D)) / (2 * a)].sort((u, v) => u - v);
+        return { type: 'real', D, roots: sorted.map(fmtNum) };
+      } else if (Math.abs(D) <= 1e-9) {
+        return { type: 'double', D: 0, roots: [fmtNum(-b / (2 * a))] };
+      } else {
+        return { type: 'complex', D, re: fmtNum(-b / (2 * a)), im: fmtNum(Math.sqrt(-D) / Math.abs(2 * a)) };
+      }
+    }
+
+    function trySolveSingleMath(clean, rawText) {
+      const lower = clean.toLowerCase();
+
+      if (lower.includes('which') && lower.includes('who') && lower.includes('where')) {
+        const isPerson = /(boy|girl|man|woman|person|student|teacher)/i.test(clean);
+        const ans = isPerson ? '(1) who' : '(2) which';
+        return {
+          detected: clean, subject: 'ENGLISH', difficulty: 'MEDIUM', diff_score: 60,
+          hud_answer: ans, hud_hint: 'RELATIVE PRONOUN', key_concept: '관계대명사 선행사 구별',
+          steps: ['선행사가 사람인지 사물인지 파악합니다.', isPerson ? '사람 선행사이므로 who를 선택합니다.' : '사물 선행사이므로 which를 선택합니다.', `정답은 ${ans} 입니다.`]
+        };
+      }
+
+      const vMatch = clean.match(/(\d+(?:\.\d+)?)\s*V\b/i), rMatch = clean.match(/(\d+(?:\.\d+)?)\s*(?:Ω|ohm)/i);
+      if (vMatch && rMatch) {
+        const v = parseFloat(vMatch[1]), r = parseFloat(rMatch[1]), iVal = fmtNum(v / r);
+        return {
+          detected: `V = ${v}V, R = ${r}Ω`, subject: 'SCIENCE', difficulty: 'EASY', diff_score: 35,
+          hud_answer: iVal + 'A', hud_hint: 'I = V / R', key_concept: '옴의 법칙 (I = V / R)',
+          steps: [`전압 V = ${v}V, 저항 R = ${r}Ω 입니다.`, `옴의 법칙 I = V / R 에 대입하면 ${v} ÷ ${r} = ${iVal}A 입니다.`]
+        };
+      }
+
+      if (/^(d\/dx|diff)/i.test(clean) || /'\s*$/.test(clean) || /(미분|도함수)/.test(rawText)) {
+        let expr = clean.replace(/^d\/dx\s*/i, '').replace(/^diff\s*\(/i, '').replace(/^f\s*\(\s*x\s*\)\s*=\s*/i, '').replace(/\)\s*'\s*$/, '').replace(/'\s*$/, '').replace(/,\s*x\s*\)?$/i, '');
+        const c = extractPolyCoeffs(expr);
+        if (c) {
+          const derivStr = formatPoly([4 * c[0], 3 * c[1], 2 * c[2], c[3]]);
+          return {
+            detected: `d/dx (${formatPoly(c)})`, subject: 'CALCULUS', difficulty: 'HARD', diff_score: 82,
+            hud_answer: derivStr, hud_hint: 'd/dx(x^n) = n*x^(n-1)', key_concept: '다항함수의 도함수 (미분)',
+            steps: [`주어진 식 f(x) = ${formatPoly(c)} 의 각 항에 미분 공식 (xⁿ)' = n·xⁿ⁻¹ 을 적용합니다.`, `상수항의 미분은 0이 되며 차수가 1씩 줄어듭니다.`, `도함수는 f'(x) = ${derivStr} 입니다.`]
+          };
+        }
+      }
+
+      if (/^(int|integrate|∫)/i.test(clean) || /(적분|정적분|부정적분)/.test(rawText)) {
+        const korRange = rawText.match(/([\-0-9.]+)\s*(?:부터|~)\s*([\-0-9.]+)\s*(?:까지)?/);
+        const symRange = clean.match(/^(?:int|∫)_?\(?([\-0-9.]+)\)?\^?\(?([\-0-9.]+)\)?\s*(.+?)(?:dx)?$/i);
+
+        if (korRange || symRange) {
+          const a = Number(korRange ? korRange[1] : symRange[1]);
+          const b = Number(korRange ? korRange[2] : symRange[2]);
+          let expr = symRange ? symRange[3] : clean.replace(new RegExp(`^${a}\\s*~?\\s*${b}`), '').replace(/dx$/i, '').trim();
+          const c = extractPolyCoeffs(expr);
+          if (c) {
+            const antiCoeffs = [c[0] / 5, c[1] / 4, c[2] / 3, c[3] / 2, c[4], 0];
+            const evalF = (x) => antiCoeffs[0]*Math.pow(x,5) + antiCoeffs[1]*Math.pow(x,4) + antiCoeffs[2]*Math.pow(x,3) + antiCoeffs[3]*Math.pow(x,2) + antiCoeffs[4]*x;
+            const fb = evalF(b), fa = evalF(a), ans = fmtNum(fb - fa);
+            return {
+              detected: `∫[${a}→${b}] (${formatPoly(c)}) dx`, subject: 'CALCULUS', difficulty: 'HARD', diff_score: 88,
+              hud_answer: ans, hud_hint: 'F(b) - F(a)', key_concept: `정적분의 계산 [${a}, ${b}]`,
+              steps: [`원시함수 F(x) = ${formatPoly(antiCoeffs)} 를 구합니다.`, `F(${b}) = ${fmtNum(fb)}, F(${a}) = ${fmtNum(fa)} 입니다.`, `정적분 값 = F(${b}) - F(${a}) = ${ans} 입니다.`]
+            };
+          }
+        }
+
+        const expr = clean.replace(/^(?:integrate|int|∫)\s*\(?/i, '').replace(/dx\s*\)?$/i, '');
+        const c = extractPolyCoeffs(expr);
+        if (c) {
+          const antiStr = formatPoly([c[0] / 5, c[1] / 4, c[2] / 3, c[3] / 2, c[4], 0]);
+          return {
+            detected: `∫ (${formatPoly(c)}) dx`, subject: 'CALCULUS', difficulty: 'HARD', diff_score: 80,
+            hud_answer: antiStr + ' + C', hud_hint: 'x^(n+1)/(n+1) + C', key_concept: '부정적분 (원시함수)',
+            steps: [`f(x) = ${formatPoly(c)} 의 각 항에 적분 공식 ∫ xⁿ dx = xⁿ⁺¹/(n+1) 을 적용합니다.`, `적분상수 C를 붙인 결과는 ${antiStr} + C 입니다.`]
+          };
+        }
+      }
+
+      if (/^(lim|limit)/i.test(clean) || /극한/.test(rawText)) {
+        const limMatch = clean.match(/(?:lim(?:it)?\s*)?x\s*->\s*([\-0-9.]+)\s*(.+)$/i);
+        if (limMatch) {
+          const t = Number(limMatch[1]), expr = limMatch[2];
+          try {
+            const v1 = evalExpr(expr, { x: t + 1e-6 }), v2 = evalExpr(expr, { x: t - 1e-6 });
+            if (isFinite(v1) && isFinite(v2)) {
+              const limVal = fmtNum((v1 + v2) / 2);
+              return {
+                detected: `lim(x→${t}) ${expr}`, subject: 'CALCULUS', difficulty: 'HARD', diff_score: 84,
+                hud_answer: limVal, hud_hint: `FACTOR & x -> ${t}`, key_concept: `함수의 극한 (x → ${t})`,
+                steps: [`x → ${t} 일 때 식의 극한값을 계산합니다.`, `수렴하는 극한값은 ${limVal} 입니다.`]
+              };
+            }
+          } catch (e) {}
+        }
+      }
+
+      if (clean.includes('=') && /x/i.test(clean)) {
+        const parts = clean.split('=');
+        if (parts.length >= 2 && parts[0].trim() && parts[1].trim()) {
+          const c = extractPolyCoeffs(`(${parts[0]}) - (${parts[1]})`);
+          if (c) {
+            const [c4, c3, c2, c1, c0] = c;
+            if (Math.abs(c4) < 1e-9 && Math.abs(c3) < 1e-9 && Math.abs(c2) < 1e-9 && Math.abs(c1) > 1e-9) {
+              const root = fmtNum(-c0 / c1);
+              return {
+                detected: clean, subject: 'ALGEBRA', difficulty: 'EASY', diff_score: 40,
+                hud_answer: `x = ${root}`, hud_hint: `${fmtNum(c1)}x = ${fmtNum(-c0)}`, key_concept: '일차방정식의 풀이',
+                steps: [`상수항을 이항하면 ${fmtNum(c1)}x = ${fmtNum(-c0)} 입니다.`, `양변을 ${fmtNum(c1)} 로 나누면 x = ${root} 입니다.`]
+              };
+            }
+            if (Math.abs(c4) < 1e-9 && Math.abs(c3) < 1e-9 && Math.abs(c2) > 1e-9) {
+              const q = solveQuadraticCoeffs(c2, c1, c0);
+              const steps = [`표준형 정리: ${formatPoly([c2, c1, c0])} = 0`, `판별식 D = b² - 4ac = ${fmtNum(q.D)}`];
+              if (q.type === 'real') {
+                steps.push(`근의 공식에 대입하면 x = ${q.roots.join(', ')} 입니다.`);
+                return { detected: clean, subject: 'ALGEBRA', difficulty: 'MEDIUM', diff_score: 68, hud_answer: `x = ${q.roots.join(', ')}`, hud_hint: `D = ${fmtNum(q.D)} > 0`, key_concept: '이차방정식 (실근)', steps };
+              } else if (q.type === 'double') {
+                steps.push(`D = 0 이므로 중근 x = ${q.roots[0]} 을 가집니다.`);
+                return { detected: clean, subject: 'ALGEBRA', difficulty: 'MEDIUM', diff_score: 62, hud_answer: `x = ${q.roots[0]} (중근)`, hud_hint: 'D = 0 (DOUBLE ROOT)', key_concept: '이차방정식 (중근)', steps };
+              } else {
+                steps.push(`D < 0 이므로 허근 x = ${q.re} ± ${q.im}i 를 가집니다.`);
+                return { detected: clean, subject: 'ALGEBRA', difficulty: 'HARD', diff_score: 85, hud_answer: `${q.re} ± ${q.im}i`, hud_hint: `D = ${fmtNum(q.D)} < 0`, key_concept: '이차방정식 (허근)', steps };
+              }
+            }
+            if (Math.abs(c4) < 1e-9 && Math.abs(c3) > 1e-9) {
+              let r1 = null;
+              for (let num = -60; num <= 60; num++) {
+                for (const den of [1, 2, 3, 4]) {
+                  const cand = num / den;
+                  if (Math.abs(c3 * Math.pow(cand,3) + c2 * Math.pow(cand,2) + c1 * cand + c0) < 1e-6) { r1 = cand; break; }
+                }
+                if (r1 !== null) break;
+              }
+              if (r1 !== null) {
+                const q2 = c3, q1 = c2 + q2 * r1, q0 = c1 + q1 * r1;
+                const qRes = solveQuadraticCoeffs(q2, q1, q0);
+                const allRoots = qRes.type === 'complex'
+                  ? `${fmtNum(r1)}, ${qRes.re} ± ${qRes.im}i`
+                  : Array.from(new Set([fmtNum(r1), ...qRes.roots].map(Number))).sort((a,b)=>a-b).map(fmtNum).join(', ');
+                return {
+                  detected: clean, subject: 'ALGEBRA', difficulty: 'HARD', diff_score: 88,
+                  hud_answer: `x = ${allRoots}`, hud_hint: `FACTOR (x - ${fmtNum(r1)})`, key_concept: '삼차방정식 (조립제법)',
+                  steps: [`x = ${fmtNum(r1)} 을 대입하면 0이 되므로 조립제법으로 인수분해합니다.`, `(x - (${fmtNum(r1)}))(${formatPoly([q2, q1, q0])}) = 0 에서 해는 x = ${allRoots} 입니다.`]
+                };
+              }
+            }
+          }
+        }
+      }
+
+      if (!clean.includes('=') && /x/i.test(clean)) {
+        const c = extractPolyCoeffs(clean);
+        if (c) {
+          const [c4, c3, c2, c1, c0] = c;
+          const derivStr = formatPoly([4 * c4, 3 * c3, 2 * c2, c1]);
+          if (Math.abs(c4) < 1e-9 && Math.abs(c3) < 1e-9 && Math.abs(c2) > 1e-9) {
+            const q = solveQuadraticCoeffs(c2, c1, c0);
+            const polyStr = formatPoly([c2, c1, c0]);
+            if (q.type === 'real') {
+              const lead = Math.abs(c2 - 1) < 1e-9 ? '' : fmtNum(c2);
+              const f1 = Number(q.roots[0]) === 0 ? 'x' : `(x ${Number(q.roots[0]) > 0 ? '- ' + q.roots[0] : '+ ' + Math.abs(Number(q.roots[0]))})`;
+              const f2 = Number(q.roots[1]) === 0 ? 'x' : `(x ${Number(q.roots[1]) > 0 ? '- ' + q.roots[1] : '+ ' + Math.abs(Number(q.roots[1]))})`;
+              const factored = `${lead}${f1}${f2}`;
+              return {
+                detected: polyStr, subject: 'POLYNOMIAL', difficulty: 'MEDIUM', diff_score: 60,
+                hud_answer: factored, hud_hint: `ROOTS: ${q.roots.join(', ')}`, key_concept: '다항식 자동 분석 (인수분해/미분)',
+                steps: [
+                  `인식된 다항식: ${polyStr}`,
+                  `인수분해 결과: ${factored}`,
+                  `방정식 (= 0) 의 해: x = ${q.roots.join(', ')}`,
+                  `도함수 (미분): ${derivStr}`
+                ]
+              };
+            }
+            return {
+              detected: polyStr, subject: 'POLYNOMIAL', difficulty: 'MEDIUM', diff_score: 55,
+              hud_answer: `f'(x) = ${derivStr}`, hud_hint: `D = ${fmtNum(q.D)}`, key_concept: '이차식 자동 분석',
+              steps: [`인식된 다항식: ${polyStr}`, `판별식 D = ${fmtNum(q.D)} (실수 범위 인수분해 불가)`, `도함수 (미분): ${derivStr}`]
+            };
+          }
+          const polyStr = formatPoly(c);
+          return {
+            detected: polyStr, subject: 'POLYNOMIAL', difficulty: 'NORMAL', diff_score: 50,
+            hud_answer: `f'(x) = ${derivStr}`, hud_hint: 'DERIVATIVE READY', key_concept: '다항식 도함수 분석',
+            steps: [`인식된 다항식: ${polyStr}`, `각 항을 미분한 도함수는 ${derivStr} 입니다.`]
+          };
+        }
+      }
+
+      const mathPart = clean.split('=')[0].trim();
+      if (mathPart && /^[0-9+\-*/().\s^a-zA-Z]+$/.test(mathPart) && /[0-9]/.test(mathPart)) {
+        try {
+          const val = evalExpr(mathPart, {});
+          if (typeof val === 'number' && isFinite(val)) {
+            const ansStr = fmtNum(val);
+            return {
+              detected: mathPart, subject: 'MATH', difficulty: 'NORMAL', diff_score: 45,
+              hud_answer: ansStr, hud_hint: 'CALCULATED', key_concept: '수식 자동 계산',
+              steps: [`인식된 수식: ${mathPart}`, `계산 결과는 ${ansStr} 입니다.`]
+            };
+          }
+        } catch (e) {}
+      }
+
+      return null;
+    }
+
+    function autoSolveEngine(rawText) {
+      const trimmed = (rawText || '').trim();
+      const cands = extractAllCandidates(trimmed);
+
+      const eqLines = cands.filter(s => s.includes('=') && /x/i.test(s) && /y/i.test(s));
+      if (eqLines.length >= 2) {
+        try {
+          const [l1, r1] = eqLines[0].split('='), [l2, r2] = eqLines[1].split('=');
+          const f1 = (x, y) => evalExpr(l1, {x, y}) - evalExpr(r1, {x, y});
+          const f2 = (x, y) => evalExpr(l2, {x, y}) - evalExpr(r2, {x, y});
+          const c1 = -f1(0, 0), a1 = f1(1, 0) + c1, b1 = f1(0, 1) + c1;
+          const c2 = -f2(0, 0), a2 = f2(1, 0) + c2, b2 = f2(0, 1) + c2;
+          const det = a1 * b2 - a2 * b1;
+          if (Math.abs(det) > 1e-9) {
+            const xVal = fmtNum((c1 * b2 - c2 * b1) / det), yVal = fmtNum((a1 * c2 - a2 * c1) / det);
+            return {
+              detected: `${eqLines[0]}  /  ${eqLines[1]}`, subject: 'SYSTEM', difficulty: 'HARD', diff_score: 76,
+              hud_answer: `x=${xVal}, y=${yVal}`, hud_hint: 'ELIMINATE Y -> FIND X', key_concept: '연립일차방정식 (가감법)',
+              steps: [`① ${fmtNum(a1)}x + (${fmtNum(b1)})y = ${fmtNum(c1)}, ② ${fmtNum(a2)}x + (${fmtNum(b2)})y = ${fmtNum(c2)}`, `연립하여 풀면 x = ${xVal}, y = ${yVal} 입니다.`]
+            };
+          }
+        } catch (e) {}
+      }
+
+      for (const cand of cands) {
+        const res = trySolveSingleMath(cand, trimmed);
+        if (res) return res;
+      }
+
+      const bestGuess = cands.find(c => /[x0-9]/.test(c)) || trimmed.replace(/\s+/g, ' ').slice(0, 60) || '인식된 식 없음';
+      return {
+        detected: bestGuess,
+        subject: 'CHECK',
+        difficulty: 'EDIT',
+        diff_score: 40,
+        hud_answer: 'CHECK APP',
+        hud_hint: 'VERIFY EQUATION',
+        key_concept: '인식된 수식 확인 필요',
+        steps: [
+          `카메라가 읽은 문장: ${bestGuess}`,
+          '주변 글자나 시계가 함께 찍혀 수식이 일부 깨졌습니다. 바로 아래 입력칸에서 식을 다듬고 [재계산]을 누르면 즉시 풀이됩니다.'
+        ]
+      };
+    }
+
+    async function renderAndSync(data) {
+      document.getElementById('resultCard').style.display = 'block';
+      document.getElementById('resSub').innerText = data.subject;
+      document.getElementById('resDiff').innerText = data.difficulty;
+      document.getElementById('resConcept').innerText = data.key_concept;
+      document.getElementById('resDetected').innerText = '인식된 수식: ' + data.detected;
+      document.getElementById('resAns').innerText = data.hud_answer;
+      if (data.detected && data.detected !== '인식된 식 없음') {
+        document.getElementById('ocrText').value = data.detected;
+      }
+      document.getElementById('resSteps').innerHTML = data.steps.map((st, idx) =>
+        `<div class="step-card"><div class="step-num">STEP ${idx + 1}</div><div class="step-body">${st}</div></div>`
+      ).join('');
+      document.getElementById('resultCard').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+
+      await safePost('/api/result', {
+        subject: data.subject, difficulty: data.difficulty, diff_score: data.diff_score,
+        hud_answer: data.hud_answer, hud_hint: data.hud_hint, key_concept: data.key_concept
+      });
+      document.getElementById('statusPill').innerText = '분석 및 전송 완료';
+    }
+
+    async function solveManual() {
+      const txt = document.getElementById('ocrText').value.trim();
+      if (!txt) return;
+      await renderAndSync(autoSolveEngine(txt));
+    }
+
+    // 백분위 히스토그램 기반 적응형 명암 보정 (화면 밝기/다크모드 무관하게 글자 분리)
+    function preprocessImage(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('이미지 읽기 실패'));
+        reader.onload = (e) => {
+          document.getElementById('preview').src = e.target.result;
+          document.getElementById('previewBox').style.display = 'block';
+          const img = new Image();
+          img.onerror = () => reject(new Error('이미지 변환 실패'));
+          img.onload = () => {
+            const maxW = 1000, scale = Math.min(1.6, maxW / img.width);
+            const c = document.createElement('canvas');
+            c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+            const ctx = c.getContext('2d');
+            ctx.drawImage(img, 0, 0, c.width, c.height);
+            const imgData = ctx.getImageData(0, 0, c.width, c.height), d = imgData.data;
+            const totalPx = c.width * c.height;
+            const gray = new Uint8Array(totalPx);
+            const hist = new Uint32Array(256);
+
+            for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+              const g = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+              gray[p] = g;
+              hist[g]++;
+            }
+
+            let acc = 0, p5 = 0, p50 = 128, p95 = 255;
+            for (let v = 0; v < 256; v++) {
+              acc += hist[v];
+              if (acc <= totalPx * 0.05) p5 = v;
+              if (acc <= totalPx * 0.50) p50 = v;
+              if (acc <= totalPx * 0.95) p95 = v;
+            }
+
+            const isDarkBg = p50 < (p5 + p95) * 0.5;
+            const span = Math.max(20, p95 - p5);
+
+            for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+              let g = gray[p];
+              if (isDarkBg) g = 255 - g;
+              const low = isDarkBg ? (255 - p95) : p5;
+              let norm = ((g - low) * 255) / span;
+              norm = Math.max(0, Math.min(255, norm));
+              norm = norm < 145 ? norm * 0.45 : 255 - (255 - norm) * 0.35;
+              d[i] = d[i + 1] = d[i + 2] = Math.round(norm);
+            }
+            ctx.putImageData(imgData, 0, 0);
+            resolve(c.toDataURL('image/png'));
+          };
+          img.src = e.target.result;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    async function handleImage(ev) {
+      const file = ev.target.files[0];
+      ev.target.value = '';
+      if (!file) return;
+      document.getElementById('statusPill').innerText = '사진 분석 중...';
+      document.getElementById('scanLaser').style.display = 'block';
+      safePost('/api/scanning', null);
+
+      try {
+        const imgUrl = await preprocessImage(file);
+        await ensureOCRReady();
+        const ret = await Tesseract.recognize(imgUrl, 'eng', {
+          logger: m => {
+            if (m.status === 'recognizing text') {
+              document.getElementById('statusPill').innerText = '분석 중 ' + Math.round(m.progress * 100) + '%';
+            }
+          }
+        });
+        document.getElementById('scanLaser').style.display = 'none';
+        const extracted = (ret.data.text || '').trim();
+        document.getElementById('ocrText').value = extracted;
+        await renderAndSync(autoSolveEngine(extracted));
+      } catch (err) {
+        document.getElementById('scanLaser').style.display = 'none';
+        document.getElementById('statusPill').innerText = '수식 확인 필요';
+        await renderAndSync(autoSolveEngine(document.getElementById('ocrText').value));
+      }
+    }
+  </script>
+</body>
+</html>
+)rawliteral";
+
+void startSetupAP() {
+  isSetupMode = true;
+  WiFi.disconnect(true);
+  delay(100);
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.setSleep(false);
+  WiFi.setTxPower(WIFI_POWER_15dBm);
+  WiFi.softAP("ESP32-StudyAI");
+  study.ipStr = "192.168.4.1";
+  drawSetupScreen();
+}
+
+void initNetwork() {
+  prefs.begin("study_wifi", true);
+  String savedSsid = prefs.getString("ssid", "");
+  String savedPass = prefs.getString("pass", "");
+  prefs.end();
+
+  if (savedSsid.length() > 0) {
+    canvas.fillScreen(TFT_BLACK);
+    canvas.setTextDatum(middle_center);
+    canvas.setFont(&fonts::Font2);
+    canvas.setTextColor(TFT_CYAN);
+    canvas.drawString("CONNECTING WIFI...", 120, 96);
+    canvas.setFont(&fonts::Font0);
+    canvas.setTextColor(TFT_WHITE);
+    canvas.drawString(savedSsid, 120, 124);
+    canvas.pushSprite(0, 0);
+
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.setTxPower(WIFI_POWER_15dBm);
+    WiFi.begin(savedSsid.c_str(), savedPass.c_str());
+
+    unsigned long t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 10000) {
+      delay(200);
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+      isSetupMode = false;
+      study.ipStr = WiFi.localIP().toString();
+      MDNS.begin("study");
+
+      canvas.fillScreen(TFT_BLACK);
+      canvas.setTextColor(TFT_YELLOW);
+      canvas.drawString("CONNECTED! OPEN IP:", 120, 95);
+      canvas.setFont(&fonts::Font4);
+      canvas.setTextColor(TFT_GREEN);
+      canvas.drawString(study.ipStr, 120, 128);
+      canvas.pushSprite(0, 0);
+      delay(3500);
+      return;
+    }
+  }
+
+  startSetupAP();
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_BTN, INPUT_PULLUP);
+
+  lcd.init();
+  lcd.setBrightness(220);
+
+  canvas.setColorDepth(16);
+  if (!canvas.createSprite(240, 240)) {
+    canvas.setColorDepth(8);
+    canvas.createSprite(240, 240);
+  }
+
+  initNetwork();
+
+  server.on("/", HTTP_GET, []() {
+    server.sendHeader("Connection", "close");
+    if (isSetupMode) {
+      server.send_P(200, "text/html", SETUP_HTML);
+    } else {
+      server.send_P(200, "text/html", INDEX_HTML);
+    }
+  });
+
+  server.on("/api/scan", HTTP_GET, []() {
+    int n = WiFi.scanNetworks();
+    String json = "[";
+    int added = 0;
+    for (int i = 0; i < n; i++) {
+      String s = WiFi.SSID(i);
+      if (s.length() == 0) continue;
+      s.replace("\"", "\\\"");
+      if (added > 0) json += ",";
+      json += "{\"ssid\":\"" + s + "\",\"rssi\":" + String(WiFi.RSSI(i)) + ",\"enc\":" + (WiFi.encryptionType(i) != WIFI_AUTH_OPEN ? "true" : "false") + "}";
+      added++;
+      if (added >= 15) break;
+    }
+    json += "]";
+    WiFi.scanDelete();
+    server.sendHeader("Connection", "close");
+    server.send(200, "application/json", json);
+  });
+
+  server.on("/api/save_wifi", HTTP_POST, []() {
+    StaticJsonDocument<512> doc;
+    if (!deserializeJson(doc, server.arg("plain"))) {
+      String ssid = doc["ssid"] | "";
+      String pass = doc["pass"] | "";
+      prefs.begin("study_wifi", false);
+      prefs.putString("ssid", ssid);
+      prefs.putString("pass", pass);
+      prefs.end();
+
+      server.send(200, "application/json", "{\"ok\":true}");
+
+      canvas.fillScreen(TFT_BLACK);
+      canvas.setTextDatum(middle_center);
+      canvas.setFont(&fonts::Font2);
+      canvas.setTextColor(TFT_GREEN);
+      canvas.drawString("WIFI SAVED!", 120, 105);
+      canvas.setFont(&fonts::Font0);
+      canvas.setTextColor(TFT_WHITE);
+      canvas.drawString("Restarting to connect...", 120, 132);
+      canvas.pushSprite(0, 0);
+
+      delay(1000);
+      ESP.restart();
+    } else {
+      server.send(400, "application/json", "{\"ok\":false}");
+    }
+  });
+
+  server.on("/api/reset_wifi", HTTP_POST, []() {
+    prefs.begin("study_wifi", false);
+    prefs.clear();
+    prefs.end();
+    server.send(200, "application/json", "{\"ok\":true}");
+    delay(600);
+    ESP.restart();
+  });
+
+  server.on("/manifest.json", HTTP_GET, []() {
+    server.sendHeader("Connection", "close");
+    server.send_P(200, "application/manifest+json", MANIFEST_JSON);
+  });
+
+  server.on("/icon.svg", HTTP_GET, []() {
+    server.sendHeader("Connection", "close");
+    server.send_P(200, "image/svg+xml", ICON_SVG);
+  });
+
+  server.on("/api/scanning", HTTP_POST, []() {
+    study.isScanning = true;
+    study.scanAngle = 0;
+    drawScanningScreen();
+    server.send(200, "application/json", "{\"ok\":true}");
+  });
+
+  server.on("/api/cancel", HTTP_POST, []() {
+    study.isScanning = false;
+    drawStudyHUD();
+    server.send(200, "application/json", "{\"ok\":true}");
+  });
+
+  server.on("/api/result", HTTP_POST, []() {
+    StaticJsonDocument<512> doc;
+    if (!deserializeJson(doc, server.arg("plain"))) {
+      study.subject    = doc["subject"] | "MATH";
+      study.difficulty = doc["difficulty"] | "MEDIUM";
+      study.diffScore  = doc["diff_score"] | 55;
+      study.hudAnswer  = doc["hud_answer"] | "DONE";
+      study.hudHint    = doc["hud_hint"] | "CHECK WEB";
+      study.keyConcept = doc["key_concept"] | "SOLVED";
+      study.solvedCount++;
+      study.isScanning = false;
+      study.displayMode = 0;
+      drawStudyHUD();
+    }
+    server.send(200, "application/json", "{\"ok\":true}");
+  });
+
+  server.on("/api/mode", HTTP_POST, []() {
+    StaticJsonDocument<128> doc;
+    if (!deserializeJson(doc, server.arg("plain"))) {
+      study.displayMode = doc["mode"] | 0;
+      if (study.displayMode == 2 && !study.timerRunning && study.timerPausedRemainMs == study.timerDurationMs) {
+        study.timerStartMs = millis();
+        study.timerRunning = true;
+      }
+      drawStudyHUD();
+    }
+    server.send(200, "application/json", "{\"ok\":true}");
+  });
+
+  server.on("/api/timer", HTTP_POST, []() {
+    StaticJsonDocument<128> doc;
+    if (!deserializeJson(doc, server.arg("plain"))) {
+      String action = doc["action"] | "set";
+      if (action == "set") {
+        unsigned long mins = constrain((int)(doc["minutes"] | 25), 1, 180);
+        study.timerDurationMs = mins * 60UL * 1000UL;
+        study.timerPausedRemainMs = study.timerDurationMs;
+        study.timerStartMs = millis();
+        study.timerRunning = true;
+        study.displayMode = 2;
+      } else if (action == "toggle") {
+        study.displayMode = 2;
+        if (study.timerRunning) {
+          study.timerPausedRemainMs = getTimerRemainMs();
+          study.timerRunning = false;
+        } else {
+          if (study.timerPausedRemainMs == 0) study.timerPausedRemainMs = study.timerDurationMs;
+          study.timerDurationMs = study.timerPausedRemainMs;
+          study.timerStartMs = millis();
+          study.timerRunning = true;
+        }
+      } else if (action == "reset") {
+        study.displayMode = 2;
+        study.timerRunning = false;
+        study.timerPausedRemainMs = study.timerDurationMs;
+      }
+      drawStudyHUD();
+    }
+    server.send(200, "application/json", "{\"ok\":true}");
+  });
+
+  server.onNotFound([]() {
+    if (isSetupMode) {
+      server.sendHeader("Location", "http://192.168.4.1/", true);
+      server.send(302, "text/plain", "");
+    } else {
+      server.send(404, "text/plain", "Not Found");
+    }
+  });
+
+  server.begin();
+  drawStudyHUD();
+}
+
+void loop() {
+  server.handleClient();
+
+  static unsigned long lastAnim = 0;
+  if (!isSetupMode && study.isScanning && millis() - lastAnim >= 60) {
+    lastAnim = millis();
+    study.scanAngle = (study.scanAngle + 24) % 360;
+    drawScanningScreen();
+  }
+
+  static unsigned long lastTimerTick = 0;
+  if (!isSetupMode && !study.isScanning && study.displayMode == 2 && millis() - lastTimerTick >= 1000) {
+    lastTimerTick = millis();
+    drawStudyHUD();
+  }
+
+  static unsigned long btnDownMs = 0;
+  static bool btnHandled = false;
+  bool curBtn = digitalRead(PIN_BTN);
+
+  if (curBtn == LOW) {
+    if (btnDownMs == 0) {
+      btnDownMs = millis();
+      btnHandled = false;
+    } else if (!btnHandled && millis() - btnDownMs >= 3000) {
+      btnHandled = true;
+      prefs.begin("study_wifi", false);
+      prefs.clear();
+      prefs.end();
+      canvas.fillScreen(TFT_BLACK);
+      canvas.setTextDatum(middle_center);
+      canvas.setFont(&fonts::Font2);
+      canvas.setTextColor(TFT_RED);
+      canvas.drawString("WIFI RESET!", 120, 120);
+      canvas.pushSprite(0, 0);
+      delay(800);
+      ESP.restart();
+    }
+  } else {
+    if (btnDownMs > 0 && !btnHandled && millis() - btnDownMs >= 30 && !isSetupMode) {
+      study.isScanning = false;
+      study.displayMode = (study.displayMode + 1) % 3;
+      if (study.displayMode == 2 && !study.timerRunning && study.timerPausedRemainMs == study.timerDurationMs) {
+        study.timerStartMs = millis();
+        study.timerRunning = true;
+      }
+      drawStudyHUD();
+    }
+    btnDownMs = 0;
+  }
+}
